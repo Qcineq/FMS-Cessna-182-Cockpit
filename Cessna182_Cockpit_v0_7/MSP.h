@@ -1,0 +1,519 @@
+
+#ifndef CESSNA_MSP_H
+#define CESSNA_MSP_H
+
+#include <Arduino.h>
+
+// ==================================================
+// CESSNA 182 - G1000 COCKPIT
+// MSP COMMUNICATION v0.2 (MSP V1 + V2)
+// ==================================================
+
+// Identyfikatory komunikatow MSP
+const uint8_t CMD_MSP_RC       = 105;
+const uint8_t CMD_MSP_RAW_GPS  = 106;
+const uint8_t CMD_MSP_ATTITUDE = 108;
+const uint8_t CMD_MSP_ANALOG   = 110;
+const uint8_t CMD_MSP_BOXIDS   = 119;
+const uint16_t CMD_MSP2_INAV_STATUS = 0x2000;
+
+// INAV runtime_config.h: armingFlags; ID 27: FAILSAFE (MSP_BOXIDS).
+constexpr uint32_t INAV_ARMED = 1UL << 2;
+constexpr uint32_t INAV_RC_LINK_DISABLED = 1UL << 18;
+constexpr uint8_t INAV_FAILSAFE_BOX_ID = 27;
+
+enum RcLinkState {
+  RC_LINK_UNKNOWN,
+  RC_LINK_OK,
+  RC_LINK_LOST,
+  RC_LINK_FAILSAFE
+};
+
+// ==================================================
+// STRUKTURA DANYCH LOTU
+// ==================================================
+
+struct FlightData {
+
+  float roll = 0.0f;
+  float pitch = 0.0f;
+
+  float gpsSpeed = 0.0f;
+  float gpsAltitude = 0.0f;
+  float gpsTrack = 0.0f;
+
+  bool gpsFix = false;
+  uint8_t satellites = 0;
+
+  float batteryVoltage = 0.0f;
+
+  uint16_t channels[32] = {0};
+  uint8_t channelCount = 0;
+
+  bool attitudeReceived = false;
+  bool gpsReceived = false;
+  bool batteryReceived = false;
+  bool rcReceived = false;
+
+  unsigned long lastAttitude = 0;
+  unsigned long lastGPS = 0;
+  unsigned long lastBattery = 0;
+  unsigned long lastRC = 0;
+
+  uint32_t armingFlags = 0;
+  bool statusReceived = false;
+  unsigned long lastStatus = 0;
+
+  // Indeks w masce trybow zalezy od listy MSP_BOXIDS, nie od ID trybu.
+  int16_t failsafeBoxIndex = -1;
+  bool boxIdsReceived = false;
+  unsigned long lastBoxIds = 0;
+  bool failsafeModeKnown = false;
+  bool failsafeModeActive = false;
+};
+
+FlightData flight;
+
+// Port komunikacyjny
+HardwareSerial mspSerial(1);
+
+// ==================================================
+// ODCZYT DANYCH LITTLE ENDIAN
+// ==================================================
+
+uint16_t mspReadU16(const uint8_t* data) {
+
+  return (uint16_t)data[0] |
+         ((uint16_t)data[1] << 8);
+}
+
+int16_t mspReadI16(const uint8_t* data) {
+
+  return (int16_t)mspReadU16(data);
+}
+
+// ==================================================
+// INICJALIZACJA UART
+// ==================================================
+
+void initMSP(int rxPin, int txPin,
+             uint32_t baudRate = 115200) {
+
+  mspSerial.begin(
+    baudRate,
+    SERIAL_8N1,
+    rxPin,
+    txPin
+  );
+
+  Serial.println("MSP UART READY");
+}
+
+// ==================================================
+// WYSLANIE ZAPYTANIA MSP V1
+// ==================================================
+
+void mspRequest(uint8_t command) {
+
+  uint8_t packet[6] = {
+    '$',
+    'M',
+    '<',
+    0,
+    command,
+    command
+  };
+
+  mspSerial.write(packet, sizeof(packet));
+}
+
+// MSP V2 native: CRC8 DVB-S2 (poly 0xD5), od flags do konca payloadu.
+uint8_t mspCRC8(uint8_t crc, uint8_t value) {
+  crc ^= value;
+  for (uint8_t bit = 0; bit < 8; bit++) {
+    crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0xD5)
+                       : (uint8_t)(crc << 1);
+  }
+  return crc;
+}
+
+void mspRequestV2(uint16_t command) {
+  uint8_t packet[9] = {
+    '$', 'X', '<', 0,
+    (uint8_t)command, (uint8_t)(command >> 8),
+    0, 0, 0
+  };
+  for (uint8_t i = 3; i < 8; i++) {
+    packet[8] = mspCRC8(packet[8], packet[i]);
+  }
+  mspSerial.write(packet, sizeof(packet));
+}
+
+// ==================================================
+// DEKODOWANIE ODEBRANYCH DANYCH
+// ==================================================
+
+void mspDecode(uint16_t command,
+               const uint8_t* data,
+               uint16_t length) {
+
+  unsigned long now = millis();
+
+  switch (command) {
+
+    case CMD_MSP_BOXIDS:
+      if (length > 0) {
+        int16_t index = -1;
+        for (uint16_t i = 0; i < length; i++) {
+          if (data[i] == INAV_FAILSAFE_BOX_ID) {
+            index = (int16_t)i;
+            break;
+          }
+        }
+        if (!flight.boxIdsReceived || index != flight.failsafeBoxIndex) {
+          flight.failsafeModeKnown = false;
+        }
+        flight.failsafeBoxIndex = index;
+        flight.boxIdsReceived = true;
+        flight.lastBoxIds = now;
+      }
+      break;
+
+    case CMD_MSP2_INAV_STATUS:
+      // cycleTime, i2cErrorCount, sensors, load (4 x U16),
+      // profile (U8), armingFlags (U32 LE), nastepnie maska trybow.
+      if (length >= 13) {
+        flight.armingFlags = (uint32_t)mspReadU16(data + 9) |
+                            ((uint32_t)mspReadU16(data + 11) << 16);
+        flight.statusReceived = true;
+        flight.lastStatus = now;
+        flight.failsafeModeKnown = false;
+        flight.failsafeModeActive = false;
+
+        if (flight.boxIdsReceived &&
+            now - flight.lastBoxIds < 7000 &&
+            flight.failsafeBoxIndex >= 0) {
+          uint16_t offset = 13 + flight.failsafeBoxIndex / 8;
+          if (offset < length) {
+            flight.failsafeModeActive =
+              (data[offset] & (1U << (flight.failsafeBoxIndex % 8))) != 0;
+            flight.failsafeModeKnown = true;
+          }
+        }
+      }
+      break;
+
+    // Przechylenie i pochylenie
+    case CMD_MSP_ATTITUDE:
+
+      if (length >= 6) {
+
+        flight.roll =
+          mspReadI16(data) / 10.0f;
+
+        flight.pitch =
+          mspReadI16(data + 2) / 10.0f;
+
+        flight.lastAttitude = now;
+        flight.attitudeReceived = true;
+      }
+
+      break;
+
+    // Dane GPS
+    case CMD_MSP_RAW_GPS:
+
+      if (length >= 16) {
+
+        flight.gpsFix = data[0] != 0;
+        flight.satellites = data[1];
+
+        flight.gpsAltitude =
+          mspReadI16(data + 10);
+
+        // cm/s na km/h
+        flight.gpsSpeed =
+          mspReadU16(data + 12) * 0.036f;
+
+        flight.gpsTrack =
+          mspReadU16(data + 14) / 10.0f;
+
+        flight.lastGPS = now;
+        flight.gpsReceived = true;
+      }
+
+      break;
+
+    // Napiecie akumulatora
+    case CMD_MSP_ANALOG:
+
+      if (length >= 7) {
+
+        // Standardowe pole MSP v1: 0.1 V
+        flight.batteryVoltage =
+          data[0] / 10.0f;
+
+        flight.lastBattery = now;
+        flight.batteryReceived = true;
+      }
+
+      break;
+
+    // Kanaly odbiornika RC
+    case CMD_MSP_RC:
+
+      if (length >= 2 && length % 2 == 0) {
+
+        flight.channelCount =
+          min((int)(length / 2), 32);
+
+        for (int i = 0;
+             i < flight.channelCount; i++) {
+
+          flight.channels[i] =
+            mspReadU16(data + i * 2);
+        }
+
+        flight.lastRC = now;
+        flight.rcReceived = true;
+      }
+
+      break;
+  }
+}
+
+// ==================================================
+// ODBIOR PAKIETOW MSP V1 I V2
+// ==================================================
+
+void mspReceive() {
+  // Wspolny parser MSP V1 i natywnego V2 (tylko odpowiedzi).
+  enum ParseState {
+    WAIT_DOLLAR, WAIT_PROTOCOL, WAIT_DIRECTION,
+    V1_LENGTH, V1_COMMAND,
+    V2_FLAGS, V2_COMMAND_LOW, V2_COMMAND_HIGH,
+    V2_LENGTH_LOW, V2_LENGTH_HIGH,
+    READ_PAYLOAD, READ_CHECKSUM
+  };
+  static ParseState state = WAIT_DOLLAR;
+  static bool v2 = false;
+  static bool success = false;
+  static uint16_t length = 0;
+  static uint16_t command = 0;
+  static uint8_t checksum = 0;
+  static uint8_t payload[255];
+  static uint16_t index = 0;
+  static unsigned long lastByte = 0;
+
+  while (mspSerial.available()) {
+    unsigned long now = millis();
+    if (now - lastByte > 100) state = WAIT_DOLLAR;
+    lastByte = now;
+    uint8_t b = mspSerial.read();
+
+    switch (state) {
+      case WAIT_DOLLAR:
+        if (b == '$') state = WAIT_PROTOCOL;
+        break;
+      case WAIT_PROTOCOL:
+        if (b == 'M' || b == 'X') {
+          v2 = b == 'X';
+          state = WAIT_DIRECTION;
+        } else if (b != '$') {
+          state = WAIT_DOLLAR;
+        }
+        break;
+      case WAIT_DIRECTION:
+        if (b == '>' || b == '!') {
+          success = b == '>';
+          checksum = 0;
+          index = 0;
+          length = 0;
+          state = v2 ? V2_FLAGS : V1_LENGTH;
+        } else {
+          state = (b == '$') ? WAIT_PROTOCOL : WAIT_DOLLAR;
+        }
+        break;
+      case V1_LENGTH:
+        length = b;
+        checksum = b;
+        state = V1_COMMAND;
+        break;
+      case V1_COMMAND:
+        command = b;
+        checksum ^= b;
+        state = length ? READ_PAYLOAD : READ_CHECKSUM;
+        break;
+      case V2_FLAGS:
+        checksum = mspCRC8(0, b);
+        state = V2_COMMAND_LOW;
+        break;
+      case V2_COMMAND_LOW:
+        command = b;
+        checksum = mspCRC8(checksum, b);
+        state = V2_COMMAND_HIGH;
+        break;
+      case V2_COMMAND_HIGH:
+        command |= (uint16_t)b << 8;
+        checksum = mspCRC8(checksum, b);
+        state = V2_LENGTH_LOW;
+        break;
+      case V2_LENGTH_LOW:
+        length = b;
+        checksum = mspCRC8(checksum, b);
+        state = V2_LENGTH_HIGH;
+        break;
+      case V2_LENGTH_HIGH:
+        length |= (uint16_t)b << 8;
+        checksum = mspCRC8(checksum, b);
+        state = length > sizeof(payload) ? WAIT_DOLLAR :
+                length ? READ_PAYLOAD : READ_CHECKSUM;
+        break;
+      case READ_PAYLOAD:
+        payload[index++] = b;
+        checksum = v2 ? mspCRC8(checksum, b) : (uint8_t)(checksum ^ b);
+        if (index >= length) state = READ_CHECKSUM;
+        break;
+      case READ_CHECKSUM:
+        if (success && checksum == b) {
+          // Wersja V2 odpowiada tylko za nowe zapytanie o status.
+          if ((v2 && command == CMD_MSP2_INAV_STATUS) ||
+              (!v2 && command != CMD_MSP2_INAV_STATUS)) {
+            mspDecode(command, payload, length);
+          }
+        }
+        state = WAIT_DOLLAR;
+        break;
+    }
+  }
+}
+
+// ==================================================
+// CYKLICZNE ZAPYTANIA DO INAV
+// ==================================================
+
+void mspUpdate() {
+
+  static unsigned long attitudeTimer = 0;
+  static unsigned long gpsTimer = 0;
+  static unsigned long batteryTimer = 0;
+  static unsigned long rcTimer = 0;
+  static unsigned long statusTimer = 0;
+  static unsigned long boxIdsTimer = 0;
+  static bool boxIdsRequested = false;
+
+  unsigned long now = millis();
+
+  mspReceive();
+
+  // Horyzont: 25 Hz
+  if (now - attitudeTimer >= 40) {
+
+    attitudeTimer = now;
+    mspRequest(CMD_MSP_ATTITUDE);
+  }
+
+  // Kanaly RC: 20 Hz
+  if (now - rcTimer >= 50) {
+
+    rcTimer = now;
+    mspRequest(CMD_MSP_RC);
+  }
+
+  // Status INAV: 5 Hz. Zapytanie tylko do odczytu.
+  if (now - statusTimer >= 200) {
+    statusTimer = now;
+    mspRequestV2(CMD_MSP2_INAV_STATUS);
+  }
+
+  // Mapa bitow trybow: przy starcie i okresowo (np. po restarcie FC).
+  if (!boxIdsRequested ||
+      now - boxIdsTimer >= (flight.boxIdsReceived ? 5000UL : 1000UL)) {
+    boxIdsRequested = true;
+    boxIdsTimer = now;
+    mspRequest(CMD_MSP_BOXIDS);
+  }
+
+  // GPS: 5 Hz
+  if (now - gpsTimer >= 200) {
+
+    gpsTimer = now;
+    mspRequest(CMD_MSP_RAW_GPS);
+  }
+
+  // Napiecie: 2 Hz
+  if (now - batteryTimer >= 500) {
+
+    batteryTimer = now;
+    mspRequest(CMD_MSP_ANALOG);
+  }
+}
+
+// ==================================================
+// KONTROLA AKTUALNOSCI DANYCH
+// ==================================================
+
+bool mspAttitudeValid() {
+
+  return flight.attitudeReceived &&
+         millis() - flight.lastAttitude < 500 &&
+         flight.roll >= -180.0f &&
+         flight.roll <= 180.0f &&
+         flight.pitch >= -90.0f &&
+         flight.pitch <= 90.0f;
+}
+
+bool mspGPSValid() {
+
+  return flight.gpsReceived &&
+         flight.gpsFix &&
+         millis() - flight.lastGPS < 1500;
+}
+
+bool mspBatteryValid() {
+
+  return flight.batteryReceived &&
+         millis() - flight.lastBattery < 2000 &&
+         flight.batteryVoltage > 0.0f &&
+         flight.batteryVoltage <= 18.0f;
+}
+
+bool mspRCValid() {
+
+  return flight.rcReceived &&
+         millis() - flight.lastRC < 500;
+}
+
+bool mspStatusValid() {
+  return flight.statusReceived && millis() - flight.lastStatus < 1000;
+}
+
+RcLinkState getRCLinkState() {
+  if (!mspStatusValid()) return RC_LINK_UNKNOWN;
+
+  // Wyrazna informacja INAV o braku lacza (takze bez uzbrojenia).
+  if (flight.armingFlags & INAV_RC_LINK_DISABLED) return RC_LINK_LOST;
+
+  // Aktywny FAILSAFE moze rowniez wynikac z recznego wlaczenia trybu.
+  // Dlatego nie nazywamy go jednoznacznie utrata sygnalu RC.
+  bool modeKnown = flight.failsafeModeKnown && flight.boxIdsReceived &&
+                   millis() - flight.lastBoxIds < 7000;
+  if (modeKnown && flight.failsafeModeActive) return RC_LINK_FAILSAFE;
+
+  // Flaga blokady armingu nie musi byc aktualizowana w locie.
+  // Przy uzbrojonym FC wymagamy dodatkowo wiarygodnej maski trybow.
+  if ((flight.armingFlags & INAV_ARMED) && !modeKnown) return RC_LINK_UNKNOWN;
+
+  return RC_LINK_OK;
+}
+
+const char* rcLinkStateText(RcLinkState state) {
+  switch (state) {
+    case RC_LINK_OK: return "OK";
+    case RC_LINK_LOST: return "LOST";
+    case RC_LINK_FAILSAFE: return "FAILSAFE";
+    default: return "NO STATUS";
+  }
+}
+
+#endif
