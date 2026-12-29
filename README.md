@@ -175,22 +175,46 @@ The startup artwork is drawn for up to 2,000 ms after display and MSP initializa
 
 The v1.2 snapshot contains the four project source files listed above. Keep the .ino filename and its parent sketch directory consistent when opening any historical snapshot in Arduino IDE.
 
-The required library-level configuration is equivalent to the following pin definitions (this is a pin-map excerpt, not a complete replacement for the verified local setup):
+### TFT_eSPI hardware profile and ST7735 address offsets
 
-```cpp
-#define ST7735_DRIVER
-#define TFT_WIDTH  128
-#define TFT_HEIGHT 128
-#define TFT_SCLK    7
-#define TFT_MOSI    9
-#define TFT_DC      4
-#define TFT_RST     5
-#define TFT_CS     -1   // external chip selection in the sketch
-#define LOAD_GLCD
-#define LOAD_FONT2
-```
+The [TFT_eSPI_Patch](TFT_eSPI_Patch/) directory archives the two headers supplied from the working development installation. They are **library-level files**, not additional Arduino sketch tabs.
 
-**Reproducibility limitation:** the installed TFT_eSPI library was adjusted on the development PC to correct the ST7735 image offset/rotation behavior. The final init variant, offset values, SPI clock setting and modified driver files are not recorded in the source archives. Archive the known-working library folder before upgrading it; the code snapshots alone do not fully reproduce that display setup.
+| Repository file | Destination relative to the installed `TFT_eSPI/` directory |
+| --- | --- |
+| [User_Setup.h](TFT_eSPI_Patch/User_Setup.h) | `User_Setup.h` |
+| [ST7735_Rotation.h](TFT_eSPI_Patch/TFT_Drivers/ST7735_Rotation.h) | `TFT_Drivers/ST7735_Rotation.h` |
+
+Install TFT_eSPI, retain a copy of the original library directory, then apply the archived files to the paths above. For a standard Arduino IDE sketchbook on Windows the library is normally under `Documents/Arduino/libraries/TFT_eSPI/` (use the actual sketchbook path if different). Verify that `User_Setup_Select.h` selects the root `User_Setup.h` rather than another setup header. Rebuild the sketch after changing the library files.
+
+The archived setup defines:
+
+| Setting | Value |
+| --- | --- |
+| Setup identifier | Cessna182 Dual TFT |
+| Driver / panel variant | `ST7735_DRIVER`, `ST7735_GREENTAB3` |
+| Logical panel size | 128 × 128 |
+| Colour order | `TFT_RGB_ORDER TFT_BGR` |
+| SPI host selection | `USE_HSPI_PORT` |
+| SPI frequency | 20 MHz (configured) |
+| GPIO (SCK / MOSI / MISO) | 7 / 9 / −1 |
+| GPIO (DC / RST / CS) | 4 / 5 / −1 (CS handled by firmware) |
+| Font support | GLCD, Font 2/4/6/7/8, GFXFF, smooth fonts |
+| SPI transactions | Enabled |
+
+The ST7735 controller has addressable display memory beyond the panel's visible 128 × 128 area. Its column and row origin must be selected consistently with the controller orientation. The archived driver uses the following offsets for `INITR_GREENTAB3`:
+
+| TFT_eSPI rotation | Column offset (`colstart`) | Row offset (`rowstart`) |
+| ---: | ---: | ---: |
+| 0 | 2 | 3 |
+| **1 — used by cockpit** | **3** | **2** |
+| 2 | 2 | 1 |
+| 3 | 1 | 2 |
+
+The firmware calls `tft.setRotation(1)` for the common display driver. The EIS mounting correction is handled separately by reversing its framebuffer in firmware; changing the driver's global rotation to correct only the EIS is not equivalent.
+
+Incorrect panel initialization, logical dimensions or address offsets can cause a stable but shifted or clipped image. The BGR setting controls red/blue channel order independently of position. The supplied rotation header's GREENTAB3 offsets also agree with the currently published [upstream rotation table](https://github.com/Bodmer/TFT_eSPI/blob/master/TFT_Drivers/ST7735_Rotation.h); do not assume that a custom offset change is required on every TFT_eSPI release. The archive preserves the actual working file rather than claiming a verified diff against a specific historical release.
+
+**Reproducibility status:** the setup and rotation files are now recorded exactly as supplied by the project owner. The installed TFT_eSPI version and any other local library modifications (including the initialization or definitions headers) have not been independently verified. Retain the complete working library directory, including its version and upstream licence notices, before upgrading. No new physical display test was performed for this documentation update.
 
 ### INAV port configuration
 
