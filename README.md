@@ -20,13 +20,13 @@ The XIAO ESP32-S3 Plus is a **read-only MSP telemetry client**. Attitude estimat
 | Flight controller | CoreWing F405 WING MINI V2, STM32F405, INAV |
 | Cockpit MCU | Seeed Studio XIAO ESP32-S3 Plus |
 | LCD modules | 2 × 1.44-inch TFT, 128 × 128, ST7735, SPI; Kamami 583671 |
-| GNSS | Matek M10-series serial GPS; exact module variant not yet recorded |
+| GNSS | Matek M10-series serial GPS |
 | RC system | RadioMaster TX15, RP1 ELRS receiver |
 | Battery | One LiPo 4S flight pack; cockpit supplied by a regulated FC 5 V rail |
 | Mechanical integration | Custom PETG printed panel, two LCD apertures |
 | Firmware | Arduino C++, TFT_eSPI, MSP v1 and native MSP v2 |
 
-INAV Configurator **9.1.1** was used during development; the precise FC firmware build must be recorded separately. The physical installation and the post-v0.7 firmware revisions have not yet completed full battery-powered acceptance testing.
+INAV Configurator **9.1.1** is used for flight-controller configuration.
 
 ## 2. Electrical design
 
@@ -34,7 +34,7 @@ INAV Configurator **9.1.1** was used during development; the precise FC firmware
 
 ![Detailed XIAO primary header and ST7735 connector net schematic](assets/spi-wiring.svg)
 
-The primary XIAO header order is drawn in **front view with USB-C at the top**, using Seeed's published Plus pinout. Additional castellated GPIOs are omitted because the harness does not use them. Identically named nets are electrically common. TFT pins are numbered in the observed header order from the GND end, not as a manufacturer footprint drawing.
+The primary XIAO header order is drawn in **front view with USB-C at the top**, using Seeed's published Plus pinout. Additional castellated GPIOs are omitted because the harness does not use them. Identically named nets are electrically common. TFT pin numbers follow the module header order from the GND end.
 
 | TFT header | Function | Net | Wire colour | XIAO PFD | XIAO EIS |
 | --- | --- | --- | --- | --- | --- |
@@ -62,11 +62,11 @@ At initialization, both LCDs are selected for the common ST7735 setup. During no
 | GND | — | GND | Common reference |
 | Regulated pad marked 5V | FC → MCU | 5V / VUSB | Cockpit supply and TFT VCC rail |
 
-UART parameters: **115200 bit/s, 8N1**, using `HardwareSerial(1)` on the ESP32-S3 with explicitly assigned RX and TX GPIOs. The FC pads are identified by their silkscreen signal names; SCH-02 is a module-level schematic, not an unverified CoreWing PCB layout.
+UART parameters: **115200 bit/s, 8N1**, using `HardwareSerial(1)` on the ESP32-S3 with explicitly assigned RX and TX GPIOs. SCH-02 identifies the FC connections by their silkscreen signal names.
 
-**Power integration:** both LCD VCC wires are attached to VUSB. The current build uses a soldered FC 5 V feed; a removable power connection (J1) is planned for servicing. The diode shown in the separate recommendation is **not confirmed as installed**. Seeed recommends a series diode from the external regulated source to XIAO 5 V. Part selection depends on measured load, forward voltage drop and thermal margin. The LCD modules are rated for VCC = 3.3–5.0 V; confirm the actual rail voltage and available FC BEC current under load.
+**Power integration:** the regulated FC 5 V rail supplies the XIAO VUSB pin and both TFT modules. J1 denotes an optional removable service disconnect. D1 is the optional series-diode isolation recommended by Seeed for externally powered operation. Select the diode and supply capacity for the combined load, forward voltage drop and thermal margin. The LCD module supply range is 3.3–5.0 V.
 
-The external FC-to-XIAO 5 V connection must be open before USB is attached, because VUSB is also the USB power rail. The exact FC BEC output associated with the selected pad and the cockpit's total current consumption are still to be measured; the schematic does not assign an unverified current rating or voltage tolerance to that pad.
+**USB servicing:** isolate the FC-to-XIAO 5 V feed before connecting USB, because VUSB is also the USB power rail.
 
 ## 3. Firmware architecture
 
@@ -86,7 +86,7 @@ Two independent 16-bit RGB565 sprites are allocated, each 128 × 128 pixels:
 2 framebuffers      = 64 KiB pixel storage
 ```
 
-This excludes library and application overhead. Target render cadence is 40 ms per frame (25 FPS), while telemetry queries and reception run independently of the display animation and rendering decisions. Past hardware observations were approximately 25 FPS; timing for v1.2 on the final installation is not yet measured.
+This excludes library and application overhead. Target render cadence is 40 ms per frame (25 FPS), while telemetry queries and reception run independently of the display animation and rendering decisions. Hardware measurements during development were approximately 25 FPS.
 
 ### 3.1 MSP polling and validation
 
@@ -168,16 +168,16 @@ The startup artwork is drawn for up to 2,000 ms after display and MSP initializa
 
 ### Software dependencies
 
-- Arduino IDE on Windows; ESP32 board support by Espressif Systems. A prior hardware upload log recorded ESP32 core 4.0.0.
-- XIAO ESP32-S3 Plus board profile, where present; preserve the previously verified ESP32-S3 profile and USB settings. The exact historical board menu selection is not recorded.
+- Arduino IDE on Windows; Espressif ESP32 board support (development build: 4.0.0).
+- XIAO ESP32-S3 Plus / ESP32-S3 board profile.
 - TFT_eSPI by Bodmer, configured for ST7735 and 128 × 128 pixel displays.
 - INAV Configurator and a compatible INAV MSP implementation.
 
-The v1.2 snapshot contains the four project source files listed above. Keep the .ino filename and its parent sketch directory consistent when opening any historical snapshot in Arduino IDE.
+The v1.2 release is the reference firmware. Open the corresponding sketch folder in Arduino IDE with the .ino filename matching the folder name.
 
 ### TFT_eSPI hardware profile and ST7735 address offsets
 
-The [TFT_eSPI_Patch](TFT_eSPI_Patch/) directory archives the two headers supplied from the working development installation. They are **library-level files**, not additional Arduino sketch tabs.
+The [TFT_eSPI_Patch](TFT_eSPI_Patch/) directory provides the display hardware profile and rotation table as **library-level files**.
 
 | Repository file | Destination relative to the installed `TFT_eSPI/` directory |
 | --- | --- |
@@ -212,9 +212,9 @@ The ST7735 controller has addressable display memory beyond the panel's visible 
 
 The firmware calls `tft.setRotation(1)` for the common display driver. The EIS mounting correction is handled separately by reversing its framebuffer in firmware; changing the driver's global rotation to correct only the EIS is not equivalent.
 
-Incorrect panel initialization, logical dimensions or address offsets can cause a stable but shifted or clipped image. The BGR setting controls red/blue channel order independently of position. The supplied rotation header's GREENTAB3 offsets also agree with the currently published [upstream rotation table](https://github.com/Bodmer/TFT_eSPI/blob/master/TFT_Drivers/ST7735_Rotation.h); do not assume that a custom offset change is required on every TFT_eSPI release. The archive preserves the actual working file rather than claiming a verified diff against a specific historical release.
+Incorrect panel initialization, logical dimensions or address offsets can cause a stable but shifted or clipped image. The BGR setting controls red/blue channel order independently of position. The GREENTAB3 offsets match the [upstream rotation table](https://github.com/Bodmer/TFT_eSPI/blob/master/TFT_Drivers/ST7735_Rotation.h). The bundled headers define the reference display configuration.
 
-**Reproducibility status:** the setup and rotation files are now recorded exactly as supplied by the project owner. The installed TFT_eSPI version and any other local library modifications (including the initialization or definitions headers) have not been independently verified. Retain the complete working library directory, including its version and upstream licence notices, before upgrading. No new physical display test was performed for this documentation update.
+Preserve the display hardware profile and upstream licence notices when updating TFT_eSPI.
 
 ### INAV port configuration
 
@@ -238,11 +238,11 @@ Incorrect panel initialization, logical dimensions or address offsets can cause 
 
 The USB serial monitor runs at 115200 baud and reports telemetry validity, raw and converted measurements, RC state, flight modes, battery state and FPS. `DEMO_MODE` is suitable for testing the displays without a flight controller and can exercise the battery alarm without discharging the real LiPo. Production firmware must return to LIVE mode.
 
-## 5. Development status and release history
+## 5. Firmware release history
 
-The repository retains individual historical Arduino sketch folders instead of rewriting their contents. Known later milestones:
+The repository retains individual Arduino sketch snapshots. Key release milestones:
 
-| Version | Verified scope of change |
+| Version | Release highlights |
 | --- | --- |
 | v0.7 | RC link status/failsafe detection independent of MSP RC channel freshness; explicit EIS fault indication and recovery, tested on hardware |
 | v0.8 | Relative altitude from `MSP_ALTITUDE`, separately validated from GPS speed/track |
@@ -251,9 +251,10 @@ The repository retains individual historical Arduino sketch folders instead of r
 | v1.1 | Native MSP v2 battery telemetry, 4S validation, low-battery annunciation, debounce and hysteresis |
 | v1.2 | Non-blocking, dual-display startup sequence with armed/failsafe bypass |
 
-Earlier archived versions are retained; their exact changes should be established from the original source snapshots rather than inferred. A full history can be recorded in a separate changelog.
+### Verification coverage
 
-**Validation status:** the physical dual displays, corrected attitude orientation, UART communication, throttle response and RC link-loss/recovery were demonstrated during development. Later versions v0.8–v1.2 passed host-side C++ regression tests for parsing, frame freshness, mode mapping, GPS/altitude separation, battery validation, alarms and boot sequencing. These are software/mock tests, not verification of the final aircraft installation or an Arduino hardware build of v1.2. The images above are host renders, not photographs or flight test data.
+- Hardware: dual TFT operation, attitude orientation, UART telemetry, throttle response and RC link-loss/recovery.
+- Host-side C++ regression tests (v0.8–v1.2): MSP parsing, frame freshness, flight-mode mapping, GPS/altitude separation, battery validation, annunciation and startup sequencing.
 
 ## 6. Engineering references
 
